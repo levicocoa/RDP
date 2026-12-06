@@ -55,6 +55,44 @@ const client = new Client({
   ],
 });
 
+// ---------------------------------------------------------------------------
+// Slash command registration — registered globally AND per server (per-server
+// is instant; global can take up to an hour to show up). Retried until it
+// works so the commands always end up live.
+// ---------------------------------------------------------------------------
+let registrationSucceeded = false;
+
+async function registerAllCommands(reason = "boot") {
+  const results = [];
+  try {
+    await client.application.commands.set(commandJson);
+    registrationSucceeded = true;
+    results.push("global ✓");
+  } catch (err) {
+    results.push(`global ✗ (${err.message})`);
+  }
+
+  const targets = new Map(client.guilds.cache.map((g) => [g.id, g]));
+  const explicit = process.env.DISCORD_GUILD_ID || "";
+  if (explicit && !targets.has(explicit)) {
+    try {
+      targets.set(explicit, await client.guilds.fetch(explicit));
+    } catch (err) {
+      results.push(`guild ${explicit} ✗ (${err.message})`);
+    }
+  }
+  for (const guild of targets.values()) {
+    try {
+      await guild.commands.set(commandJson);
+      registrationSucceeded = true;
+      results.push(`${guild.name} ✓`);
+    } catch (err) {
+      results.push(`${guild.name} ✗ (${err.message})`);
+    }
+  }
+  console.log(`Slash commands [${reason}]: ${results.join(", ")}`);
+}
+
 client.once(Events.ClientReady, async () => {
   console.log(`Logged in as ${client.user.tag}`);
   const ai = aiInfo();
@@ -62,22 +100,20 @@ client.once(Events.ClientReady, async () => {
   if (!aiConfigured()) {
     console.warn("No AI key — smart chat will only respond to direct mentions/replies.");
   }
-  try {
-    const guildId = process.env.DISCORD_GUILD_ID || "";
-    if (guildId) {
-      const guild = await client.guilds.fetch(guildId);
-      await guild.commands.set(commandJson);
-      console.log(`Slash commands registered to guild ${guildId} (instant).`);
-    } else {
-      await client.application.commands.set(commandJson);
-      console.log("Slash commands registered globally (may take a few minutes to appear).");
-    }
-  } catch (err) {
-    console.error("Failed to register slash commands:", err.message);
-  }
+  await registerAllCommands("boot");
+  // If registration failed (e.g. Discord hiccup), keep trying.
+  setInterval(() => {
+    if (!registrationSucceeded) registerAllCommands("retry");
+  }, 60_000);
   console.log(
     `Invite: https://discord.com/oauth2/authorize?client_id=${client.user.id}&scope=bot%20applications.commands&permissions=84992`,
   );
+});
+
+// The moment the bot joins a server, register commands there — instant availability.
+client.on(Events.GuildCreate, (guild) => {
+  if (!client.isReady()) return; // startup cache sync — the ready handler covers it
+  registerAllCommands(`joined ${guild.name}`);
 });
 
 // ---------------------------------------------------------------------------
@@ -85,6 +121,7 @@ client.once(Events.ClientReady, async () => {
 // ---------------------------------------------------------------------------
 client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
+  console.log(`Interaction: /${interaction.commandName} from ${interaction.user?.username}`);
   try {
     switch (interaction.commandName) {
       case "enablechat": {
@@ -97,7 +134,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         store.enable(interaction.channelId);
         await interaction.reply(
-          `✅ Smart chat enabled in <#${interaction.channelId}>. I'll read messages here and reply when someone is talking to me.`,
+          `✅ Smart chat enabled in <#${interaction.channelId}>.\n` +
+            `Mention me, reply to me, say hi, or ask something — I read the context and answer when a message seems directed at me. Chatter between other people I leave alone.`,
         );
         break;
       }
@@ -122,14 +160,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
         });
         break;
       }
-      default:
+      default: {
         await interaction.reply({
-          content: "Unknown command.",
+          content:
+            `I don't know the command \`/${interaction.commandName}\` — it's probably left over from an old version of me. ` +
+            `My commands are: \`/enablechat\`, \`/disablechat\`, \`/chatstatus\`.`,
           flags: MessageFlags.Ephemeral,
         });
+      }
     }
   } catch (err) {
-    console.error("interaction error:", err);
+    console.error(`interaction error (/${interaction.commandName}):`, err);
     await interaction
       .reply({ content: "Something went wrong running that command.", flags: MessageFlags.Ephemeral })
       .catch(() => {});
@@ -200,34 +241,46 @@ client.on(Events.MessageCreate, async (message) => {
     const forced =
       message.mentions.has(client.user) || Boolean(ref && ref.author.id === client.user.id);
 
-    let decision;
-    if (aiConfigured()) {
-      await message.channel.sendTyping().catch(() => {});
-      const transcript = await buildTranscript(message, client.user.id);
-      try {
-        decision = await decideAndReply({
-          transcript,
-          userName: message.author.username,
-          latestText: clean(message.content) || "[attachment/embed only]",
-          forced,
-        });
-      } catch (err) {
-        console.error("AI call failed:", err.message);
+    let typingTimer = null;
+    try {
+      let decision;
+      if (aiConfigured()) {
+        // Only show typing when a reply is guaranteed (mention/reply) — otherwise
+        // the indicator lies when the decision turns out to be "not directed".
+        if (forced) {
+          await message.channel.sendTyping().catch(() => {});
+          typingTimer = setInterval(() => message.channel.sendTyping().catch(() => {}), 8000);
+        }
+        const transcript = await buildTranscript(message, client.user.id);
+        try {
+          decision = await decideAndReply({
+            transcript,
+            userName: message.author.username,
+            latestText: clean(message.content) || "[attachment/embed only]",
+            forced,
+          });
+        } catch (err) {
+          console.error("AI call failed:", err.message);
+          decision = fallbackDecision({ forced, latestText: message.content });
+        }
+      } else {
         decision = fallbackDecision({ forced, latestText: message.content });
       }
-    } else {
-      decision = fallbackDecision({ forced, latestText: message.content });
-    }
 
-    if (decision.directed && decision.reply) {
-      for (const part of chunk(decision.reply)) {
-        await message.reply({ content: part, allowedMentions: { parse: [], repliedUser: false } });
+      if (decision.directed) {
+        const reply =
+          decision.reply ||
+          "I'm here — not sure what to say to that one, but say it again or ask me something?";
+        for (const part of chunk(reply)) {
+          await message.reply({ content: part, allowedMentions: { parse: [], repliedUser: false } });
+        }
       }
+    } finally {
+      if (typingTimer) clearInterval(typingTimer);
     }
   } catch (err) {
     console.error("message handler error:", err);
   } finally {
-    // small grace period keeps sendTyping from re-triggering instantly
     setTimeout(() => busy.delete(message.channelId), 1000);
   }
 });

@@ -56,8 +56,10 @@ the key) if you ever want it out of the code.
 | `/chatstatus` | Shows whether it's on here |
 
 How it decides: every message in an enabled channel triggers one AI call with the last
-~12 messages as context. The model answers `{"directed": true/false, "reply": ...}` —
-mentions/replies to the bot always count as directed. Non-directed chatter is ignored.
+~12 messages as context. The model answers `{"directed": true/false, "reply": ...}`.
+Mentions and replies to the bot always count as directed; so do greetings, questions,
+conversation the bot was part of, and anything ambiguous — it only stays quiet when two
+other people are clearly talking to each other.
 
 ## Local development
 
