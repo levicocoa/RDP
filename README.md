@@ -4,6 +4,10 @@ Discord bot with **per-channel smart chat**. Run `/enablechat` in a channel and 
 starts reading messages there: it looks at recent context and decides whether someone is
 talking **to it**, then replies only when it is. Built to run on **Railway**.
 
+The AI brain is preconfigured: **GPT-6.1 Sol** through the **xingchi API**
+(`https://api.xingchiapi.com/v1`, OpenAI Responses API) with the key hardcoded in
+`src/ai.js` — it works with zero AI setup.
+
 ## One-time Discord setup
 
 1. Create an application at <https://discord.com/developers/applications>.
@@ -28,18 +32,20 @@ talking **to it**, then replies only when it is. Built to run on **Railway**.
    | Variable | Required | What it is |
    |---|---|---|
    | `DISCORD_TOKEN` | yes | Bot token from the Discord developer portal |
-   | `AI_API_KEY` | recommended | Grok/xAI API key — enables the smart decide-and-reply brain. (`GROK_API_KEY`, `XAI_API_KEY`, `OPENAI_API_KEY` also work.) |
    | `DISCORD_GUILD_ID` | optional | Your server ID → slash commands register instantly there instead of globally |
-   | `AI_BASE_URL` | optional | Default `https://api.x.ai/v1` (set to any OpenAI-compatible API) |
-   | `AI_MODEL` | optional | Default `grok-4.3` |
-   | `AI_REASONING_EFFORT` | optional | e.g. `low` — cheaper/faster replies if the API supports it |
+   | `AI_BASE_URL` | optional | Default `https://api.xingchiapi.com/v1` (preconfigured; override for another OpenAI-style API) |
+   | `AI_MODEL` | optional | Default `gpt-6.1-sol` |
+   | `AI_API_KEY` | optional | Preconfigured xingchi key hardcoded in `src/ai.js` — set this to use your own key |
+   | `AI_API_STYLE` | optional | `responses` (default, OpenAI Responses API) or `chat` (chat completions) |
+   | `AI_REASONING_EFFORT` | optional | Default `low` (GPT-6.1 Sol's minimum) — set empty to omit |
    | `BOT_NAME` | optional | Name the bot uses in chat, default `WeirdlyBot` |
    | `DATA_FILE` | optional | Where enabled channels are stored (default `./data/enabled-channels.json`) |
 
 4. Deploy. The health endpoint at `/` returns `ok` so Railway sees the service healthy.
 
-Without an AI key the bot still works: it responds to direct mentions, replies to its
-messages, and anything naming it — and tells you to set `AI_API_KEY`.
+Note: the API key is committed in `src/ai.js` because that's how you wanted it — anyone
+who can read the repo can read the key. Set `AI_API_KEY` in Railway Variables (or rotate
+the key) if you ever want it out of the code.
 
 ## Usage
 
@@ -57,7 +63,7 @@ mentions/replies to the bot always count as directed. Non-directed chatter is ig
 
 ```sh
 npm install
-cp .env.example .env   # fill in DISCORD_TOKEN etc.
+cp .env.example .env   # only DISCORD_TOKEN is needed
 npm start
 ```
 

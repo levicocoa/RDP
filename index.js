@@ -8,6 +8,7 @@ import {
 } from "discord.js";
 import {
   aiConfigured,
+  aiInfo,
   botName,
   decideAndReply,
   fallbackDecision,
@@ -56,8 +57,10 @@ const client = new Client({
 
 client.once(Events.ClientReady, async () => {
   console.log(`Logged in as ${client.user.tag}`);
+  const ai = aiInfo();
+  console.log(`AI brain: ${ai.model} @ ${ai.baseUrl} (${ai.style} API, key ${ai.key})`);
   if (!aiConfigured()) {
-    console.warn("No AI_API_KEY set — smart chat will only respond to direct mentions/replies.");
+    console.warn("No AI key — smart chat will only respond to direct mentions/replies.");
   }
   try {
     const guildId = process.env.DISCORD_GUILD_ID || "";
