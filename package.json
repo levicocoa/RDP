@@ -1,0 +1,17 @@
+{
+  "name": "weirdlybot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Discord bot with per-channel smart chat (reads context, decides if it's being talked to, replies). Railway ready.",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.0.0"
+  }
+}
