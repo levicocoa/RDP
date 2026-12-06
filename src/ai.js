@@ -68,30 +68,50 @@ async function post(path, body) {
   return { ok: res.ok, status: res.status, json, text };
 }
 
-/** Pull the {"directed": bool, "reply": "..."} object out of a model response. */
+/**
+ * Pull the {"directed": bool, "reply": "..."} object out of a model response.
+ * Tolerant: fenced JSON, single-quoted JSON, key:value regex, and — as a last
+ * resort — plain prose treated as a reply.
+ */
 export function extractDecision(text) {
   if (!text) return null;
   let t = String(text).trim();
   const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fence) t = fence[1].trim();
-  let obj = null;
-  try {
-    obj = JSON.parse(t);
-  } catch {
-    const m = t.match(/\{[\s\S]*?\}/);
+
+  const tryParse = (s) => {
+    try {
+      const o = JSON.parse(s);
+      return o && typeof o === "object" ? o : null;
+    } catch {
+      return null;
+    }
+  };
+  const fromObject = (obj) => ({
+    directed: obj.directed === true || obj.directed === "true" || obj.directed === 1,
+    reply: typeof obj.reply === "string" ? obj.reply.trim() : "",
+  });
+
+  let obj = tryParse(t);
+  if (!obj) {
+    const m = t.match(/\{[\s\S]*\}/);
     if (m) {
-      try {
-        obj = JSON.parse(m[0]);
-      } catch {
-        /* fall through */
-      }
+      obj = tryParse(m[0]) || tryParse(m[0].replace(/'/g, '"'));
     }
   }
-  if (!obj || typeof obj !== "object") return null;
-  const directed =
-    obj.directed === true || obj.directed === "true" || obj.directed === 1;
-  const reply = typeof obj.reply === "string" ? obj.reply.trim() : "";
-  return { directed, reply };
+  if (obj) return fromObject(obj);
+
+  // Single-quoted or broken-JSON shape: pull the keys with regex.
+  const d = t.match(/['"]?directed['"]?\s*[:=]\s*(true|false)/i);
+  if (d) {
+    const r = t.match(/['"]?reply['"]?\s*[:=]\s*['"]([\s\S]*?)['"]/i);
+    return { directed: d[1].toLowerCase() === "true", reply: (r?.[1] || "").trim() };
+  }
+
+  // Model ignored the format completely and wrote prose — treat it as the reply.
+  if (!/^\s*[[{]/.test(t) && t.length <= 600) return { directed: true, reply: t };
+
+  return null;
 }
 
 function buildMessages({ transcript, userName, latestText, forced }) {
@@ -99,10 +119,11 @@ function buildMessages({ transcript, userName, latestText, forced }) {
   const system = [
     `You are ${name}, a casual, helpful Discord bot chatting in a server.`,
     `Read the recent chat transcript and the LATEST message at the end.`,
-    `Decide if the LATEST message is DIRECTED AT YOU (the assistant).`,
-    `It is directed at you when it: mentions you, replies to your message, calls you by name, asks you something, or clearly continues a conversation with you.`,
-    `Ordinary chatter between other people that is not addressed to you is NOT directed at you — stay quiet for those.`,
-    `If directed, write a reply as ${name}: natural Discord tone, plain text, under 350 characters, no @mentions, no walls of text.`,
+    `Decide if the LATEST message is DIRECTED AT YOU (the assistant), and if so reply to it.`,
+    `Treat it as directed when ANY of these hold: it mentions you, replies to your message, calls you by name, asks a question, greets you or the room (hi, hello, hey, yo, sup, ping, test), continues a recent conversation you were part of, or is ambiguous but plausibly addressed to you.`,
+    `Treat it as NOT directed ONLY when it is clearly two or more OTHER people talking to each other and nothing invites your input.`,
+    `When in doubt, REPLY — people enabled you in this channel because they want you to talk.`,
+    `Reply as ${name}: natural Discord tone, plain text, under 350 characters, no @mentions, no walls of text.`,
   ];
   if (forced) {
     system.push(
@@ -110,7 +131,7 @@ function buildMessages({ transcript, userName, latestText, forced }) {
     );
   }
   system.push(
-    `Respond with ONLY a JSON object, no other text: {"directed": true or false, "reply": "your reply here, empty if not directed"}`,
+    `Respond with ONLY a JSON object, no other text: {"directed": true or false, "reply": "your reply here, empty string if not directed"}`,
   );
 
   const user = [
@@ -152,7 +173,14 @@ function requestFor(style, withEffort, messages) {
 
 function extractText(json) {
   if (!json) return "";
-  if (json.choices?.[0]?.message?.content) return json.choices[0].message.content;
+  const chatContent = json.choices?.[0]?.message?.content;
+  if (chatContent) {
+    return typeof chatContent === "string"
+      ? chatContent
+      : Array.isArray(chatContent)
+        ? chatContent.map((p) => p?.text || p?.content || "").join("")
+        : String(chatContent);
+  }
   if (json.output_text) return json.output_text;
   if (Array.isArray(json.output)) {
     return json.output
@@ -202,23 +230,25 @@ export async function decideAndReply({ transcript, userName, latestText, forced 
     const decision = extractDecision(raw);
     if (decision) return decision;
 
-    // Model ignored the JSON format. If the message is forced-directed, use the raw text.
+    // Unparseable output — if the message is forced-directed, use the raw text.
     const fallbackReply = String(raw).trim().slice(0, 500);
     return { directed: Boolean(forced && fallbackReply), reply: forced ? fallbackReply : "" };
   }
   throw lastErr || new Error("AI call failed");
 }
 
-/** No AI key (or every API attempt failed): small local heuristic so the bot still works. */
+/** No AI key (or every API attempt failed): local heuristic so the bot still talks. */
 export function fallbackDecision({ forced, latestText }) {
   const name = botName().toLowerCase();
   const text = String(latestText || "").toLowerCase();
-  const named = text.includes(name) || text.includes("bot");
-  const directed = Boolean(forced || named);
+  const named = text.includes(name) || /\b(bot|robot)\b/.test(text);
+  const greeting = /\b(hi|hello|hey|yo|sup|ping|test|good (morning|afternoon|evening))\b/.test(text);
+  const question = text.includes("?");
+  const directed = Boolean(forced || named || greeting || question);
   return {
     directed,
     reply: directed
-      ? `hey! my AI brain couldn't reach the API just now — but I heard you. Try again in a bit?`
+      ? `hey! I'm having trouble reaching my AI brain right now (API error) — but I heard you. I'll be back in a bit.`
       : "",
   };
 }
