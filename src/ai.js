@@ -2,27 +2,45 @@
  * The brain: given recent chat context plus the newest message, decide whether
  * the message is directed at the bot, and if so, draft a reply.
  *
- * One single model call does both. Works with the xAI Grok API out of the box
- * and with any OpenAI-compatible API (OpenAI, OpenRouter, …) via env vars.
+ * One single model call does both. Defaults are hardcoded to the xingchi API
+ * with GPT-6.1 Sol over the OpenAI Responses API (same setup as the Codex CLI
+ * config). Env vars (AI_BASE_URL / AI_MODEL / AI_API_KEY / AI_API_STYLE …)
+ * override everything.
  */
 
-const BASE_URL = (process.env.AI_BASE_URL || "https://api.x.ai/v1").replace(/\/+$/, "");
-const MODEL = process.env.AI_MODEL || "grok-4.3";
-const MAX_TOKENS = Number(process.env.AI_MAX_TOKENS) || 500;
+const DEFAULT_BASE_URL = "https://api.xingchiapi.com/v1";
+const DEFAULT_MODEL = "gpt-6.1-sol";
+// Preconfigured key for the xingchi API. Override with AI_API_KEY to use your own.
+const DEFAULT_API_KEY =
+  "sk-953c2a5950bf9d73b4b7fa2f8ba0ad7e5985ab318222276c033484e4e19fbceb";
+// Sent by the working Codex CLI setup; harmless for other OpenAI-compatible APIs.
+const DEFAULT_EXTRA_HEADERS = { "x-openai-actor-authorization": "local-image-extension" };
+
+const BASE_URL = (process.env.AI_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, "");
+const MODEL = process.env.AI_MODEL || DEFAULT_MODEL;
+const MAX_TOKENS = Number(process.env.AI_MAX_TOKENS) || 2000;
 const TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 30000;
+// GPT-6.1 Sol's floor is "low" — fast + cheap for chat replies. "" disables.
+const EFFORT = process.env.AI_REASONING_EFFORT !== undefined ? process.env.AI_REASONING_EFFORT : "low";
+// "responses" = OpenAI Responses API (what gpt-6.1-sol / xingchi use), "chat" = chat completions.
+const STYLE = (process.env.AI_API_STYLE || "responses").toLowerCase();
 
 export function getApiKey() {
   return (
     process.env.AI_API_KEY ||
+    process.env.OPENAI_API_KEY ||
     process.env.GROK_API_KEY ||
     process.env.XAI_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    ""
+    DEFAULT_API_KEY
   );
 }
 
 export function aiConfigured() {
   return Boolean(getApiKey());
+}
+
+export function aiInfo() {
+  return { baseUrl: BASE_URL, model: MODEL, style: STYLE, key: getApiKey() ? "set" : "MISSING" };
 }
 
 export function botName() {
@@ -35,6 +53,7 @@ async function post(path, body) {
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${getApiKey()}`,
+      ...DEFAULT_EXTRA_HEADERS,
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -107,57 +126,90 @@ function buildMessages({ transcript, userName, latestText, forced }) {
   ];
 }
 
+function requestFor(style, withEffort, messages) {
+  const effort = withEffort ? EFFORT : "";
+  if (style === "chat") {
+    return {
+      path: "/chat/completions",
+      body: {
+        model: MODEL,
+        messages,
+        max_tokens: MAX_TOKENS,
+        ...(effort ? { reasoning_effort: effort } : {}),
+      },
+    };
+  }
+  return {
+    path: "/responses",
+    body: {
+      model: MODEL,
+      input: messages.map((m) => ({ role: m.role, content: m.content })),
+      max_output_tokens: MAX_TOKENS,
+      ...(effort ? { reasoning: { effort } } : {}),
+    },
+  };
+}
+
+function extractText(json) {
+  if (!json) return "";
+  if (json.choices?.[0]?.message?.content) return json.choices[0].message.content;
+  if (json.output_text) return json.output_text;
+  if (Array.isArray(json.output)) {
+    return json.output
+      .flatMap((p) => (Array.isArray(p?.content) ? p.content : []))
+      .map((c) => c?.text || "")
+      .join("");
+  }
+  return "";
+}
+
+function isNetworkError(err) {
+  return (
+    err?.name === "TimeoutError" ||
+    err?.name === "AbortError" ||
+    /fetch failed|network|ENOTFOUND|ECONN|ETIMEDOUT|EAI_AGAIN|socket/i.test(String(err?.message))
+  );
+}
+
 /**
  * @returns {Promise<{directed: boolean, reply: string}>}
  */
 export async function decideAndReply({ transcript, userName, latestText, forced }) {
   const messages = buildMessages({ transcript, userName, latestText, forced });
-  const effort = process.env.AI_REASONING_EFFORT || "";
-
-  // 1) Standard OpenAI-compatible chat completions (xAI still serves this as legacy)
-  let res = await post("/chat/completions", {
-    model: MODEL,
-    messages,
-    max_tokens: MAX_TOKENS,
-    temperature: 0.7,
-    ...(effort ? { reasoning_effort: effort } : {}),
-  });
-
-  // 2) xAI is moving models to the Responses API — fall back if chat completions 404s
-  if (res.status === 404) {
-    res = await post("/responses", {
-      model: MODEL,
-      max_output_tokens: MAX_TOKENS,
-      input: messages.map((m) => ({ role: m.role, content: m.content })),
-      ...(effort ? { reasoning: { effort } } : {}),
-    });
+  const order = STYLE === "chat" ? ["chat", "responses"] : ["responses", "chat"];
+  // Preferred endpoint first, then the other; each with reasoning effort, then without.
+  const ladder = [];
+  for (const withEffort of [true, false]) {
+    for (const style of order) ladder.push({ style, withEffort });
   }
 
-  if (!res.ok) {
-    throw new Error(`AI API ${res.status}: ${String(res.text).slice(0, 300)}`);
+  let lastErr = null;
+  for (const step of ladder) {
+    const { path, body } = requestFor(step.style, step.withEffort, messages);
+    let res;
+    try {
+      res = await post(path, body);
+    } catch (err) {
+      if (isNetworkError(err)) throw err; // network is down — don't retry the ladder
+      lastErr = err;
+      continue;
+    }
+    if (!res.ok) {
+      lastErr = new Error(`AI API ${res.status} (${step.style}${step.withEffort ? "" : ", no effort"}): ${String(res.text).slice(0, 250)}`);
+      continue;
+    }
+    const raw = extractText(res.json);
+    const decision = extractDecision(raw);
+    if (decision) return decision;
+
+    // Model ignored the JSON format. If the message is forced-directed, use the raw text.
+    const fallbackReply = String(raw).trim().slice(0, 500);
+    return { directed: Boolean(forced && fallbackReply), reply: forced ? fallbackReply : "" };
   }
-
-  let raw = "";
-  if (res.json?.choices?.[0]?.message?.content) {
-    raw = res.json.choices[0].message.content;
-  } else if (res.json?.output_text) {
-    raw = res.json.output_text;
-  } else if (Array.isArray(res.json?.output)) {
-    raw = res.json.output
-      .flatMap((p) => (Array.isArray(p?.content) ? p.content : []))
-      .map((c) => c?.text || "")
-      .join("");
-  }
-
-  const decision = extractDecision(raw);
-  if (decision) return decision;
-
-  // Model ignored the JSON format. If the message is forced-directed, use the raw text.
-  const fallbackReply = String(raw).trim().slice(0, 500);
-  return { directed: Boolean(forced && fallbackReply), reply: forced ? fallbackReply : "" };
+  throw lastErr || new Error("AI call failed");
 }
 
-/** No AI key (or the API failed): very small local heuristic so the bot still works. */
+/** No AI key (or every API attempt failed): small local heuristic so the bot still works. */
 export function fallbackDecision({ forced, latestText }) {
   const name = botName().toLowerCase();
   const text = String(latestText || "").toLowerCase();
@@ -166,7 +218,7 @@ export function fallbackDecision({ forced, latestText }) {
   return {
     directed,
     reply: directed
-      ? `hey! my AI brain isn't connected right now (set AI_API_KEY in the Railway variables and I'll chat properly).`
+      ? `hey! my AI brain couldn't reach the API just now — but I heard you. Try again in a bit?`
       : "",
   };
 }
